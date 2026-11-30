@@ -4,6 +4,7 @@ import { spawn, type ChildProcess, type Serializable } from 'node:child_process'
 import { DesktopParentAuthentication } from './parent-authentication.ts'
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { DesktopHostProxyTrustPreference, DesktopHostProxyPreferences } from '@deepseek-ai/dsh-desktop-host/types'
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
 import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
@@ -81,7 +82,17 @@ export interface DesktopQuitInspection {
 export const QUIT_INSPECTION_DEADLINE_MS = 2_000
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
+const MAX_PROXY_IPC_TEXT_LENGTH = 64 * 1024
+const MAX_PROXY_LOOKUPS = 32
 const runIdSchema = z.uuid()
+
+function parseSystemProxyUrl(value: unknown): URL | undefined {
+  if (typeof value !== 'string' || value.length > MAX_PROXY_IPC_TEXT_LENGTH || value.includes('#')) return undefined
+  const url = URL.parse(value)
+  if (url === null || (url.protocol !== 'http:' && url.protocol !== 'https:')
+    || url.username !== '' || url.password !== '' || url.href !== value) return undefined
+  return url
+}
 
 function isOwnedHostUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false
@@ -192,6 +203,8 @@ export class DesktopHostFatalError extends Error {
 
 /** Launch configuration and Main-process listeners for one Desktop Host. */
 export interface DesktopHostProcessOptions {
+  /** Certificate mode for proxied requests. Omission selects system certificates. */
+  readonly proxyTrust?: DesktopHostProxyTrustPreference
   /** Loopback inspector port for workspace development. */
   readonly inspectPort?: number | undefined
   /** Environment inherited by the Host and its plugin subprocesses. Defaults to the current process environment. */
@@ -208,6 +221,10 @@ export interface DesktopHostProcessOptions {
   readonly onPlatformSession?: (session: PlatformSession | null) => void
   /** Diagnostic sink; malformed records are ignored without failing the Host. */
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
+  /** Saved defaults privately handed to the child during startup. */
+  readonly desktopProxy?: DesktopHostProxyPreferences
+  /** Chromium proxy lookup for one validated HTTP(S) URL from the authenticated Host. */
+  readonly resolveSystemProxy?: (url: string) => Promise<string>
   /** Feature exchanges attached before the spawned Host sends its first message. */
   readonly channels?: readonly DesktopHostChannel[]
 }
@@ -228,6 +245,7 @@ export class DesktopHostProcess {
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
+  private readonly proxyLookups = new Map<number, { cancelled: boolean }>()
   private nextControlId = 1
   private readonly controlRequests = new Map<number, {
     resolve: (response: DesktopHostControlResponse) => void
@@ -279,6 +297,19 @@ export class DesktopHostProcess {
       stopping: () => this.stopping,
     }))
     child.on('message', (message: unknown) => {
+      if (typeof message === 'object' && message !== null && 'type' in message
+        && (message.type === 'system-proxy-request' || message.type === 'system-proxy-cancel')) {
+        if (!('requestId' in message) || typeof message.requestId !== 'number'
+          || !Number.isSafeInteger(message.requestId) || message.requestId < 1) return
+        const current = this.proxyLookups.get(message.requestId)
+        if (message.type === 'system-proxy-cancel') {
+          if (current !== undefined) current.cancelled = true
+        } else if (current === undefined) {
+          const url = 'url' in message ? parseSystemProxyUrl(message.url) : undefined
+          void this.answerSystemProxy(child, message.requestId, url)
+        }
+        return
+      }
       if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'plugin-operation') {
         const record = 'record' in message ? parsePluginOperationRecord(message.record) : undefined
         if (record !== undefined && record.runId === this.runId) {
@@ -299,7 +330,7 @@ export class DesktopHostProcess {
       if (message.type === 'starting') {
         if (this.runId === undefined && !this.failureReported && !this.stopping) {
           this.runId = message.runId
-          void this.#authentication.deliver(child).catch((error: unknown) => {
+          void this.#authentication.deliver(child, this.options.proxyTrust, this.options.desktopProxy).catch((error: unknown) => {
             this.fail(error instanceof Error ? error : new Error(String(error)))
             child.kill('SIGTERM')
           })
@@ -326,6 +357,7 @@ export class DesktopHostProcess {
         else request?.reject(new Error(message.error))
       }
     })
+    child.once('disconnect', () => { this.proxyLookups.clear() })
     child.once('error', (error) => { this.fail(error) })
     this.exitPromise = new Promise<void>((resolve) => {
       child.once('close', (code) => {
@@ -336,6 +368,43 @@ export class DesktopHostProcess {
       })
     })
     return this.readyPromise
+  }
+
+  private async answerSystemProxy(child: ChildProcess, requestId: number, url: URL | undefined): Promise<void> {
+    const available = (): boolean => child.connected && !this.stopping && !this.failureReported
+    if (!available()) return
+    const reply = (result: { directive: string } | { failed: true }): void => {
+      if (!available()) return
+      try {
+        child.send({ type: 'system-proxy-result', requestId, ...result }, (_error) => {
+          // The Host owns the deadline for a reply lost on a disconnected channel.
+        })
+      } catch (_ipcFailure) {
+        // The same Host deadline covers a synchronous failure to send this reply.
+      }
+    }
+    const resolve = this.options.resolveSystemProxy
+    const delivery = this.#authentication.delivery
+    if (url === undefined || resolve === undefined || delivery === undefined || this.proxyLookups.size >= MAX_PROXY_LOOKUPS) {
+      reply({ failed: true })
+      return
+    }
+    const lookup = { cancelled: false }
+    this.proxyLookups.set(requestId, lookup)
+    let result: { directive: string } | { failed: true }
+    try {
+      await delivery
+      if (lookup.cancelled || !available()) return
+      const directive = await resolve(url.href)
+      result = directive.length <= MAX_PROXY_IPC_TEXT_LENGTH ? { directive } : { failed: true }
+    } catch (_error) {
+      // Chromium errors can retain the supplied URL.
+      result = { failed: true }
+    } finally {
+      // Chromium's resolveProxy cannot be cancelled. Its lookup retains the slot until it settles.
+      this.proxyLookups.delete(requestId)
+    }
+    if (!lookup.cancelled) reply(result)
   }
 
   /**
@@ -417,6 +486,7 @@ export class DesktopHostProcess {
     const child = this.child
     if (child === undefined) return
     this.stopping = true
+    this.proxyLookups.clear()
     this.options.onPlatformSession?.(null)
     if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error !== null) this.fail(error) })
     const exited = this.exitPromise ?? Promise.resolve()
@@ -436,6 +506,7 @@ export class DesktopHostProcess {
   }
 
   private fail(error: Error): void {
+    this.proxyLookups.clear()
     if (this.runId !== undefined) Object.assign(error, { hostRunId: this.runId })
     this.options.onPlatformSession?.(null)
     this.readyReject(error)

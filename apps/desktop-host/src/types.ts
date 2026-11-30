@@ -5,6 +5,7 @@
  * other: each validates every message it receives at runtime, so this module only keeps one declaration of a message
  * set. It is not a plugin API: plugins use `ctx.sharedTexture` from `@deepseek-ai/dsh-shared-texture`.
  */
+import type { ProxyCertificateMode } from '@deepseek-ai/dsh-http-proxy'
 import type { SharedTextureCapabilities } from '@deepseek-ai/dsh-shared-texture'
 
 /** Host control request; Main validates every field before Electron or native work. */
@@ -43,4 +44,16 @@ export interface SharedTextureMainReply {
   requestId: number
   value?: unknown
   error?: string
+}
+
+/** Certificate mode for proxied TLS on this Desktop launch. */
+export interface DesktopHostProxyTrustPreference {
+  readonly mode: ProxyCertificateMode
+}
+
+/** Validated Electron preferences supplied once through authenticated private startup IPC. */
+export interface DesktopHostProxyPreferences {
+  readonly useSystemProxy: boolean
+  readonly address: string
+  readonly noProxy: string
 }

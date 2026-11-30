@@ -26,6 +26,7 @@ it('listens before delivery and accepts one exact desktop credential message', a
   channel.emit('message', { type: 'unrelated' })
   channel.emit('message', { type: 'desktop-auth', secret: value })
   expect(await received.secret).toBe(value)
+  expect(received.proxyCertificateMode).toBe('system')
   expect(received.signal.aborted).toBe(false)
   expect(channel.listenerCount('message')).toBe(1)
   received.dispose()
@@ -33,7 +34,35 @@ it('listens before delivery and accepts one exact desktop credential message', a
   expect(channel.listenerCount('disconnect')).toBe(0)
 })
 
+it.each(['system', 'node', 'insecure'])('delivers the shell-approved %s mode with the private credential', async (mode) => {
+  const channel = new Channel()
+  const received = receiveDesktopSecret(channel)
+  onTestFinished(() => { received.dispose() })
+  const proxyTrust = { mode }
+  const value = secret()
+  channel.emit('message', { type: 'desktop-auth', secret: value, proxyTrust })
+  expect(await received.secret).toBe(value)
+  expect(received.proxyCertificateMode).toBe(mode)
+})
+
+it('receives Desktop routing preferences with the private credential', async () => {
+  const channel = new Channel()
+  const received = receiveDesktopSecret(channel)
+  onTestFinished(() => { received.dispose() })
+  const proxy = { address: 'https://proxy.example', noProxy: 'office.example', useSystemProxy: false }
+  channel.emit('message', { type: 'desktop-auth', secret: secret(), proxy })
+  await received.secret
+  expect(received.proxy).toEqual(proxy)
+})
+
 it.each([
+  { type: 'desktop-auth', secret: secret(), proxyTrust: null },
+  { type: 'desktop-auth', secret: secret(), proxyTrust: {} },
+  { type: 'desktop-auth', secret: secret(), proxyTrust: { system: false } },
+  { type: 'desktop-auth', secret: secret(), proxyTrust: { mode: 'unknown' } },
+  { type: 'desktop-auth', secret: secret(), proxyTrust: { mode: 'insecure', system: true } },
+  { type: 'desktop-auth', secret: secret(), proxyTrust: { system: true, pem: 'obsolete' } },
+  { type: 'desktop-auth', secret: secret(), proxy: { address: 'https://user:pass@proxy.example', noProxy: '', useSystemProxy: false } },
   { type: 'desktop-auth' },
   { type: 'desktop-auth', secret: 'bad-secret' },
   { type: 'desktop-auth', secret: 'A'.repeat(42) + 'B' },

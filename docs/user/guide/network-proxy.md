@@ -2,7 +2,7 @@
 
 English | [中文](network-proxy.zh.md)
 
-DSH routes its outbound requests — model calls, web search, page fetches, and MCP servers over HTTP — through the proxy named by the standard proxy environment variables. It reads them at launch; nothing else needs configuring. A few paths stay direct by design or by runtime limit, listed under "What stays direct" below.
+Desktop can route Host HTTP(S) requests through a saved proxy address or the operating system’s manual proxy or PAC settings. Both Desktop and the CLI support proxy environment variables for model calls, page fetches, and other requests through the shared HTTP client.
 
 ## Export the variables
 
@@ -15,19 +15,13 @@ Put both lines in your shell profile so every `dsh` invocation inherits them, or
 
 A proxy that needs credentials takes them in the URL: `http://user:password@proxy.example:8080`. DSH never prints the URL back: a diagnostic names the variable it rejected, so neither the username nor the password appears anywhere.
 
-## Why your browser is proxied but your terminal is not
+## Use the system proxy or PAC in Desktop
 
-This is the most common surprise, and it is not specific to DSH. There is no single "system proxy" that all software obeys — there are three unrelated mechanisms:
+In Desktop, open **Settings → Network settings → Proxy server**. In **Proxy**, enter an HTTP or HTTPS proxy address without credentials to use it for both protocols. To follow your operating system’s settings, leave **Proxy** empty and select **Use system proxy or PAC** (off by default). On Windows, the PAC script address is under **Settings → Network & internet → Proxy → Use setup script**. In **No Proxy**, list any hosts to reach directly, separated by commas. Save, then quit and reopen Desktop. Electron stores these preferences in `desktop/proxy.json` under its userData directory. If the file cannot be read, startup reports its path so you can repair it or remove it to restore defaults.
 
-| Mechanism | Who follows it |
-|---|---|
-| The operating system's proxy settings | Safari, most native macOS apps, Chrome and Edge |
-| The `HTTP_PROXY` / `HTTPS_PROXY` environment variables | `curl`, `git`, `npm`, `pip`, and DSH |
-| TUN mode (a virtual network interface) | Everything, transparently |
+Any nonempty `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` selects environment routing for both protocols, including when an address is rejected. A nonempty `NO_PROXY` overrides the saved bypass list. Lowercase spellings are supported. Loopback and matching bypass targets stay direct. When system routing is active, the Desktop Host asks Chromium for each eligible URL, including redirects. The CLI uses its launch environment. PAC applies to the Desktop Host’s shared HTTP client. Child processes use their own environments.
 
-The "system proxy" switch in a proxy application such as Clash writes only the first one. Browsers pick it up; command-line tools never see it. That is why exporting the variables is a separate step, and why turning on TUN mode makes both work without any variables at all.
-
-DSH does not read the operating system's proxy settings. Export the variables, or use TUN mode.
+System routes support ordered `PROXY`, `HTTPS`, and `DIRECT` entries. The Host tries the next entry only when proxy DNS or TCP connection establishment fails and the request can be safely retried. Direct fallback requires a `DIRECT` entry. Certificate errors, rejected tunnels, and requests for proxy authentication end the request.
 
 ## Choose what stays direct
 
@@ -49,7 +43,7 @@ You do not need to list `localhost` or `127.0.0.1`. DSH always bypasses loopback
 
 **`ALL_PROXY` alone is enough.** DSH falls back to it for both schemes, even though Node and curl differ on this. Setting `HTTPS_PROXY` explicitly is still clearer.
 
-**A TLS-intercepting corporate proxy needs its certificate.** If requests fail with a certificate error once the proxy is reachable, point Node at your organisation's CA bundle before launching:
+**CLI trust for a TLS-intercepting corporate proxy.** If CLI requests fail certificate verification through a reachable proxy, set the path to the CA file from IT before launch. Desktop manages its proxied connections through the [proxy certificate settings](#desktop-proxy-ca).
 
 ```sh
 export NODE_EXTRA_CA_CERTS=/path/to/corporate-ca.pem
@@ -61,6 +55,32 @@ Node reads that variable only at process start, so export it before running `dsh
 
 **A password in the proxy URL reaches those tools too.** `HTTPS_PROXY=http://alice:s3cret@proxy.example:8080` is a normal environment variable, so every command DSH runs — including the ones the model writes — can read it, and a command that prints its environment puts the password in output that is kept. This is how the variable already behaves for everything else in your shell. If that matters, give the proxy a credential-free entry point, or authenticate it some other way than in the URL.
 
+<a id="desktop-proxy-ca"></a>
+
+## Desktop trust for a TLS-intercepting proxy
+
+Open **Settings → Network settings → Proxy certificates**, choose a mode, then quit and reopen Desktop. The mode applies to proxies selected by a manual address, the launch environment, or PAC.
+
+| Mode | How the Host handles TLS on proxied connections |
+|---|---|
+| Use operating system certificates (default) | Add the operating system’s trusted roots to Node.js’s default trust set and verify the certificate chain and hostname. |
+| Use Node.js certificates | Verify the certificate chain and hostname with the Host process’s default Node.js trust set, including CAs loaded at launch through `NODE_EXTRA_CA_CERTS`. |
+| Skip certificate verification | TLS still encrypts traffic, but the Host cannot authenticate its peer. A service impersonating the proxy or destination can read or alter the traffic. |
+
+The mode applies both to the TLS handshake with an HTTPS proxy and to the HTTPS destination handshake inside a CONNECT tunnel. Direct requests, including bypass matches and PAC `DIRECT`, use their usual Node.js certificate verification. If verification fails in either CA mode, check that the peer presents the intermediate certificates needed to build the chain.
+
+Administrators can supply an additional PEM bundle for the destination inside one proxy’s CONNECT tunnels. Set both values in the same source, either the launch environment or `$DSH_HOME/.env`, then restart Desktop. This example uses an HTTP proxy and a Windows path.
+
+```dotenv
+HTTPS_PROXY=http://proxy.example:8080
+DSH_PROXY_CA_ENDPOINT=http://proxy.example:8080
+DSH_PROXY_CA_FILE=C:/Company/Certificates/proxy-roots.pem
+```
+
+Use the proxy’s scheme, host and port for `DSH_PROXY_CA_ENDPOINT`. Put any credentials in `HTTPS_PROXY`. Set `DSH_PROXY_CA_FILE` to the absolute path of a PEM file containing only CA certificates. The Desktop Host reports invalid settings at startup.
+
+In either verified mode, the Host adds this PEM to the trust set for HTTPS destinations reached through the specified proxy.
+
 ## What stays direct
 
 Not every request DSH makes goes through the proxy:
@@ -68,7 +88,6 @@ Not every request DSH makes goes through the proxy:
 - **Anything on this machine.** Loopback is always direct: `localhost`, the whole `127.0.0.0/8` range, `::1`, and `0.0.0.0`. A proxy cannot usefully reach a service that only listens locally.
 - **Code the model writes.** Workflow workers and Node ptc-runtime processes receive no proxy settings, so model-authored scripts cannot read a proxy URL that may carry a password. Direct requests must configure any required proxy themselves and remain subject to the execution sandbox.
 - **Usage telemetry.** The OTLP exporter uses Node's own HTTP client rather than the one a proxy configures, so telemetry connects directly and simply fails where direct egress is blocked. Nothing you do in DSH depends on it. Set `DSH_TELEMETRY_MODE=DISABLED` to turn it off entirely.
-- **`web_fetch` to a literal private address.** A URL naming an address like `http://10.0.0.5/` is refused rather than handed to the proxy, the same refusal it gets with no proxy configured.
 
 ## Check that it worked
 

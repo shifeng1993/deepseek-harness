@@ -136,12 +136,15 @@ describe('runProfile with an application-owned profile', () => {
     }
     const environment = createLaunchEnvironmentSnapshot([{ source: 'process', values: { HTTPS_PROXY: 'http://localhost:8080' } }])
     const runtime = { profile, installAnchor: join(home, 'runtime/package.json') }
+    const systemProxyResolver = { resolve: async () => 'DIRECT' }
     try {
       const { shutdown } = await runProfile({
-        environment, profile: 'desktop', resolvedProfile: runtime,
+        environment, profile: 'desktop', resolvedProfile: runtime, systemProxyResolver, proxyCertificateMode: 'insecure',
         patchFiles: [relative(process.cwd(), overlay)], args: ['--port', '0', '--no-open'],
       })
-      expect(installProxyFromEnvironment).toHaveBeenCalledWith(environment, expect.any(Function))
+      expect(installProxyFromEnvironment).toHaveBeenCalledWith(environment, expect.any(Function), {
+        systemProxyResolver, proxyCertificateMode: 'insecure',
+      })
       const resolution = vi.mocked(createRuntimeResolution).mock.settledResults
         .find(result => result.type === 'fulfilled')?.value
       expect(resolution?.profileDir).toBe(home)
@@ -207,10 +210,12 @@ describe('profile User-Agent suffix', () => {
     const profile: Profile = { skippedBundles: [],
       name: 'my web', dir: home, patchPath: join(home, 'cordis.patch.yml'), patches: [], layers: [],
     }
+    const environment = createLaunchEnvironmentSnapshot([])
     await expect(runProfile({
-      environment: createLaunchEnvironmentSnapshot([]), profile: 'my web', patchFiles: [], args: [],
+      environment, profile: 'my web', patchFiles: [], args: [],
       resolvedProfile: { profile, installAnchor: join(home, 'runtime/package.json') },
     })).rejects.toBe(failure)
     expect(seen).toBe('dsh-profile/my%20web')
+    expect(installProxyFromEnvironment).toHaveBeenCalledWith(environment, expect.any(Function), {})
   })
 })

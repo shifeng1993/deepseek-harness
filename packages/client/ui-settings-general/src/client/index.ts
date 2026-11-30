@@ -18,7 +18,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type {} from '@deepseek-ai/dsh-client-modules/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { closeTopModal } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { closeTopModal, IconGlobeOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the settings slot declarations plus the ctx.configForms Context
 // merge. Cross-plugin collaboration goes through the service, never a value
 // import (client bundle purity gate).
@@ -38,8 +38,15 @@ import { SettingsRoot } from './SettingsRoot.tsx'
 import { DesktopUpdateBadge } from './DesktopUpdateIndicator.tsx'
 import type { DesktopUpdateBridge } from '../types.ts'
 import { DesktopChannelSource, type DesktopChannelSnapshot } from './desktop-channel-source.ts'
+import { DesktopProxySection } from './DesktopProxySection.tsx'
+import { DesktopProxySource } from './desktop-proxy-source.ts'
+import { DesktopProxyRow, type DesktopProxyInjected } from './DesktopProxyRow.tsx'
+import type { DesktopProxySettingsBridge } from '../types.ts'
 import { DesktopChannelRow, DesktopChannelToast } from './DesktopChannelRow.tsx'
 import { DesktopUpdateSource } from './desktop-update-source.ts'
+import { DesktopProxyTrustSource } from './desktop-proxy-trust-source.ts'
+import { DesktopProxyTrustRow, type ProxyTrustRowInjected } from './DesktopProxyTrustRow.tsx'
+import type { DesktopProxyTrustBridge } from '../types.ts'
 import { CloseLabel, HeaderContent, TriggerContent } from './chrome.tsx'
 import { GeneralSection, type GeneralSectionInjected } from './GeneralSection.tsx'
 import { SettingsSectionView } from './SettingsSectionView.tsx'
@@ -119,7 +126,37 @@ export function apply(ctx: ClientContext): void {
   }, CurrentVersionRow))
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-settings-general: dictionaries')
   const connection = ctx.get('connection') as ConnectionHandle
-  const carrier = (globalThis as typeof globalThis & { dshDesktop?: { protocolVersion: number; updates?: DesktopUpdateBridge } }).dshDesktop
+  const carrier = (globalThis as typeof globalThis & { dshDesktop?: {
+    protocolVersion: number
+    updates?: DesktopUpdateBridge
+    proxyTrust?: DesktopProxyTrustBridge
+    proxySettings?: DesktopProxySettingsBridge
+  } }).dshDesktop
+  const trust = carrier?.protocolVersion === 1 && carrier.proxyTrust ? new DesktopProxyTrustSource(carrier.proxyTrust) : undefined
+  if (trust !== undefined) {
+    const reload = (): void => { void trust.refresh() }
+    ctx.effect(() => {
+      reload()
+      window.addEventListener('focus', reload)
+      return () => { window.removeEventListener('focus', reload) }
+    }, 'ui-settings-general: desktop proxy trust')
+    ctx.slots.inject('settings.proxy.item', () => ctx.slots.register({
+      name: 'settings.proxy.item', id: 'desktop-proxy-trust', order: 71, locale: NS,
+      inject: (): ProxyTrustRowInjected => ({ hooks: { trust: trust.store }, setMode: mode => trust.setMode(mode), reload }),
+    }, DesktopProxyTrustRow))
+  }
+  const proxyBridge = carrier?.protocolVersion === 1 ? carrier.proxySettings : undefined
+  if (proxyBridge !== undefined) {
+    const source = new DesktopProxySource(proxyBridge)
+    ctx.effect(() => () => { source.dispose() }, 'ui-settings-general: desktop proxy')
+    ctx.slots.inject('settings.proxy.item', () => ctx.slots.register({
+      name: 'settings.proxy.item', id: 'desktop-proxy', order: 70, locale: NS,
+      inject: (): DesktopProxyInjected => ({
+        hooks: { proxy: source.store }, retry: () => { source.retry() },
+        save: (value, expected) => source.save(value, expected),
+      }),
+    }, DesktopProxyRow))
+  }
   const desktopUpdate = new DesktopUpdateSource(carrier?.protocolVersion === 1 ? carrier.updates : undefined)
   ctx.effect(() => () => { desktopUpdate.dispose() }, 'ui-settings-general: desktop update carrier')
   const channelBridge = carrier?.protocolVersion === 1 ? carrier.updates?.channels : undefined
@@ -147,6 +184,15 @@ export function apply(ctx: ClientContext): void {
   // seat, and the nav label is a thunk the owner resolves per render — no
   // locale/change re-registration wiring.
   const t = ctx.locale.bind(NS)
+  if (proxyBridge !== undefined || trust !== undefined) {
+    ctx.slots.inject('settings.section', () => ctx.slots.register({
+      name: 'settings.section', id: 'proxy', order: 5, label: () => t('proxy.nav'), locale: NS,
+      children: { 'settings.proxy.item': { kind: 'list', scope: 'root' } },
+    }, DesktopProxySection))
+    ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+      name: 'settings.section.icon', id: 'proxy',
+    }, IconGlobeOutlineMedium))
+  }
   ctx.slots.inject('settings.general.group', () => ctx.slots.register({
     name: 'settings.general.group', id: 'general', order: 10,
     label: () => t('general.group.general'),

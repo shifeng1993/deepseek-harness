@@ -1,7 +1,7 @@
 import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
 /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
 
-import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
+import type { DesktopProxyTrustState, DesktopChannelState, DesktopChannelChangeResult, DesktopProxySaveResult, DesktopProxySettings } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
@@ -17,10 +17,19 @@ import { createSharedTextureClientExport } from './shared-texture/preload.ts'
 function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
+    proxySettings: {
+      get: () => ipcRenderer.invoke(DESKTOP_IPC.proxySettingsGet) as Promise<DesktopProxySettings>,
+      save: (settings, expected) => ipcRenderer.invoke(DESKTOP_IPC.proxySettingsSave, settings, expected) as
+        Promise<DesktopProxySaveResult>,
+    },
     fileActions: {
       save: request => ipcRenderer.invoke(DESKTOP_IPC.fileSave, request) as Promise<FileSaveResult>,
       readClipboardImage: url => ipcRenderer.invoke(DESKTOP_IPC.clipboardImageRead, url) as
         Promise<{ bytes: Uint8Array; mediaType: string }>,
+    },
+    proxyTrust: {
+      get: () => ipcRenderer.invoke(DESKTOP_IPC.proxyTrustGet) as Promise<DesktopProxyTrustState>,
+      setMode: mode => ipcRenderer.invoke(DESKTOP_IPC.proxyTrustSetMode, mode) as Promise<DesktopProxyTrustState>,
     },
     browser: createDesktopBrowserBridge(),
     fileDrag: {

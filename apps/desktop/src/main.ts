@@ -4,7 +4,9 @@ import { installFileActions } from './file-actions.ts'
 import { configurationFailure, channelSaveFailure, configurationMessage } from './update-configuration.ts'
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update-settings.ts'
-import { isDesktopUpdateChannel } from './settings-file.ts'
+import { DesktopProxyTrust } from './proxy-trust.ts'
+import { DesktopSettingsFile, isDesktopUpdateChannel } from './settings-file.ts'
+import { parseDesktopProxySettings, DesktopProxySettingsFile } from './proxy-settings.ts'
 import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
 import { access, readFile, writeFile } from 'node:fs/promises'
@@ -384,6 +386,13 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 
 async function main(): Promise<void> {
   const desktopSettings = await readDesktopSettings(app.getPath('userData'))
+  const proxyFile = new DesktopProxySettingsFile(app.getPath('userData'))
+  const desktopProxy = await proxyFile.read()
+  const proxyTrust = new DesktopProxyTrust(new DesktopSettingsFile(app.getPath('userData')))
+  const launchTrust = await proxyTrust.get().catch((error: unknown) => {
+    console.warn('Desktop is using Node certificates for proxied requests. Check desktop/settings.json and restart.', error)
+    return { mode: 'node' as const }
+  })
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
@@ -545,6 +554,7 @@ async function main(): Promise<void> {
   const backend = new DesktopBackendController((onFailure) => {
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
       inspectPort: developmentHostInspectPort(development),
+      proxyTrust: launchTrust,
       environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
       primaryRuntime,
       packageManager: resources,
@@ -561,6 +571,9 @@ async function main(): Promise<void> {
         })
         operationJournal.enqueue(JSON.stringify(record))
       },
+      desktopProxy,
+      ...(desktopProxy.useSystemProxy && desktopProxy.address === ''
+        ? { resolveSystemProxy: (url: string) => session.defaultSession.resolveProxy(url) } : {}),
     })
     return {
       start: async () => {
@@ -871,6 +884,25 @@ async function main(): Promise<void> {
     reportFatal(new Error(message), 'web-boot')
   })
 
+  ipcMain.handle(DESKTOP_IPC.proxySettingsGet, (event) => {
+    assertProductSender(event)
+    return proxyFile.read()
+  })
+  ipcMain.handle(DESKTOP_IPC.proxySettingsSave, (event, input: unknown, previous: unknown) => {
+    assertProductSender(event)
+    const expected = parseDesktopProxySettings(previous)
+    const settings = parseDesktopProxySettings(input)
+    if (settings === undefined || expected === undefined) return { kind: 'invalid' }
+    return proxyFile.save(settings, expected)
+  })
+  ipcMain.handle(DESKTOP_IPC.proxyTrustGet, (event) => {
+    assertProductSender(event)
+    return proxyTrust.get()
+  })
+  ipcMain.handle(DESKTOP_IPC.proxyTrustSetMode, (event, mode: unknown) => {
+    assertProductSender(event)
+    return proxyTrust.setMode(mode)
+  })
   ipcMain.handle(DESKTOP_IPC.browserAcquire, (event, workspace: unknown) => {
     assertProductSender(event)
     return browserGuests.acquire(event.sender, workspace)

@@ -6,12 +6,14 @@ import { randomUUID } from 'node:crypto'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
 import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
-import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import { runProfile, type RunProfileOptions } from '@deepseek-ai/dsh/profile-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { localDragResource } from './file-drag.ts'
 import * as sharedTexture from './shared-texture.ts'
+import { loadDesktopProxyCa } from './proxy-ca.ts'
+import { createDesktopSystemProxyResolver } from './system-proxy.ts'
 
 import { installDesktopUpdateTaskControl } from './update-tasks.ts'
 import { installDesktopQuitInspection } from './quit-inspection.ts'
@@ -30,9 +32,18 @@ async function main(): Promise<void> {
     if (!process.connected || process.send === undefined) { resolve(); return }
     process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
   })
+  const runtimeDir = process.argv[2] as string
+  const projectDir = process.argv[3] as string
   let secret: string
+  let environment: RunProfileOptions['environment']
+  let proxyCa: RunProfileOptions['proxyCa']
   try {
     secret = await authentication.secret
+    authentication.signal.throwIfAborted()
+    // An empty payload path means it sits beside the runtime directory.
+    process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
+    environment = loadLayeredEnv('dsh')
+    proxyCa = await loadDesktopProxyCa(environment, authentication.signal)
     authentication.signal.throwIfAborted()
   } catch (error) {
     if (!(error instanceof DesktopAuthenticationEnd)) throw error
@@ -40,8 +51,6 @@ async function main(): Promise<void> {
     if (process.connected) process.disconnect()
     return
   }
-  const runtimeDir = process.argv[2] as string
-  const projectDir = process.argv[3] as string
   const { values, positionals: [pnpm, nodeBin] } = parseArgs({
     args: process.argv.slice(5),
     allowPositionals: true,
@@ -49,13 +58,16 @@ async function main(): Promise<void> {
   })
   const receiverPath = values['frame-receiver-path']
   if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
-  // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
-  process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
   const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
   const profile = loadProfileDirectory('dsh', projectDir, installAnchor)
   reportSkippedBundles('dsh', profile)
   const application = runProfile({
-    environment: loadLayeredEnv('dsh'),
+    environment,
+    proxyCa,
+    proxyCertificateMode: authentication.proxyCertificateMode,
+    ...(authentication.proxy === undefined ? {} : { desktopProxy: authentication.proxy }),
+    ...(authentication.proxy?.useSystemProxy === true && authentication.proxy.address === ''
+      ? { systemProxyResolver: { resolve: createDesktopSystemProxyResolver(process, send, authentication.signal) } } : {}),
     profile: 'desktop',
     resolvedProfile: { profile, installAnchor },
     patchFiles: [],

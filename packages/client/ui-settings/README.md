@@ -48,6 +48,8 @@ To customize a page's navigation icon, use `ctx.slots.inject('settings.section.i
 
 General Settings exposes the root-scoped `settings.general.group` list with registration options `id`, localized `label`, and `order`. Each group declares and renders its own child list, named `settings.general.group.<id>.item`; custom groups declaration-merge their exact child key into `SlotMap`. The default Preferences group retains `settings.general.item` for compatible additive contributions. Groups and items receive no owner data. Choose an existing group by its item slot name, not a `groupId` property; [ui-settings-general](../ui-settings-general/README.md#the-general-section) documents the built-in targets and custom-group registration. The `/client` entrypoint exports `SettingsGeneralGroupItemSlot` (the six built-in grouped item keys), `SettingsGeneralGroupOwnerProps`, and `SettingsGeneralItemOwnerProps`.
 
+Desktop also declares the root-scoped list `settings.proxy.item` when its shell offers proxy routing or certificate controls.
+
 ### Observable success and failures
 
 A committed write folds its answer into the shared mirror. Refused writes refresh the latest Host values. Browser validation uses the serialized Config schema; the Host validates complete configuration, including checks that cannot be serialized.

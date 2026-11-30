@@ -32,7 +32,9 @@ import {
 } from '@deepseek-ai/dsh-app-boot'
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
+import {
+  installProxyFromEnvironment, type DispatcherOptions, type ProxyCa, type ProxyCertificateMode, type SystemProxyResolver,
+} from '@deepseek-ai/dsh-http-proxy'
 import { DSH_LAUNCH_ENVIRONMENT_KEY, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { provideCmdline, type AppReady } from '@deepseek-ai/dsh-cmdline'
 import { createProcessShutdown, type ProcessShutdown } from './process-shutdown.ts'
@@ -246,6 +248,14 @@ export interface ResolvedProfileRuntime {
 export interface RunProfileOptions {
   /** This run's frozen environment snapshot, provided before any entry mounts. */
   environment: LaunchEnvironmentSnapshot
+  /** Desktop's authenticated system proxy lookup when the launch environment has no proxy policy. */
+  systemProxyResolver?: SystemProxyResolver
+  /** Additional CA certificates for requests tunnelled through a configured proxy. */
+  proxyCa?: ProxyCa | undefined
+  /** Certificate verification for the proxy and tunneled HTTPS destinations. Direct connections keep Node's defaults. */
+  proxyCertificateMode?: ProxyCertificateMode
+  /** Locally saved Desktop routing defaults. */
+  desktopProxy?: NonNullable<DispatcherOptions['desktopProxy']>
   /** The profile name to boot. */
   profile: string
   /** Loaded application profile; bypasses named profile initialization when supplied. */
@@ -288,6 +298,12 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   const disposeProxy = await installProxyFromEnvironment(
     options.environment,
     (message) => { process.stderr.write(`${NAME}: ${message}\n`) },
+    {
+      proxyCa: options.proxyCa,
+      proxyCertificateMode: options.proxyCertificateMode,
+      ...(options.systemProxyResolver === undefined ? {} : { systemProxyResolver: options.systemProxyResolver }),
+      ...(options.desktopProxy === undefined ? {} : { desktopProxy: options.desktopProxy }),
+    },
   )
 
   const app: { current?: Context } = {}

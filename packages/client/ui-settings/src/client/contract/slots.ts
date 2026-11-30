@@ -120,6 +120,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * this declaration, preserving existing plugin registrations.
      */
     'settings.general.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /** Desktop proxy routing and certificate controls, in display order. */
+    'settings.proxy.item': { kind: 'list'; scope: 'root'; owner: { children?: never } }
   }
 }
 /** Built-in group item slots; custom groups declare their own SlotMap keys. */

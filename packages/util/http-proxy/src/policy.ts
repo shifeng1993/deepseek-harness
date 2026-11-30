@@ -75,6 +75,31 @@ export interface ProxyPolicy {
   readonly source: 'env' | 'none'
 }
 
+/** Trusted Desktop settings applied after the launch environment has been checked. */
+export interface DesktopProxyDefaults {
+  /** Credential-free HTTP(S) origin for both schemes when no environment address was supplied. */
+  readonly address: string
+  /** Bypass entries used when the launch environment has no bypass list. */
+  readonly noProxy: string
+}
+
+/**
+ * Include Desktop bypass entries and supply its address only when the launch has no explicit proxy.
+ * @param env - Validated launch environment.
+ * @param desktop - Desktop settings captured for this Host.
+ * @returns Effective HTTP proxy variables, without changing the launch snapshot.
+ */
+export function withDesktopProxyDefaults(env: EnvLookup, desktop?: DesktopProxyDefaults): EnvLookup {
+  if (desktop === undefined) return env
+  const fallback = !hasProxyAddress(env) && desktop.address !== '' ? { value: desktop.address } : undefined
+  const noProxy = proxyBypassFromEnvironment(env) || desktop.noProxy
+  return { get(name) {
+    if (name === 'all_proxy' && fallback !== undefined) return fallback
+    if (name === 'no_proxy') return { value: noProxy }
+    return env.get(name)
+  } }
+}
+
 /** A policy that proxies nothing. Callers that have not installed a policy resolve URLs against this. */
 export const DIRECT_POLICY: ProxyPolicy = { noProxy: '', source: 'none' }
 
@@ -295,6 +320,24 @@ export function bypassesProxy(noProxy: string, url: URL): boolean {
 }
 
 /**
+ * Detect whether an address was supplied, even if validation will refuse it.
+ * @param env - launch environment snapshot.
+ * @returns whether an explicit address owns routing for this installation.
+ */
+export function hasProxyAddress(env: EnvLookup): boolean {
+  return ['http_proxy', 'https_proxy', 'all_proxy'].some(name => readEnv(env, name) !== undefined)
+}
+
+/**
+ * Read the bypass list independently of whether an environment proxy is supplied.
+ * @param env - launch environment snapshot.
+ * @returns the user's effective bypass list, or an empty list.
+ */
+export function proxyBypassFromEnvironment(env: EnvLookup): string {
+  return readEnv(env, 'no_proxy')?.value ?? ''
+}
+
+/**
  * Resolve the outbound proxy policy for this process.
  *
  * A scheme's own variable wins, then `ALL_PROXY`, then — for HTTPS only — the HTTP proxy, matching
@@ -328,8 +371,7 @@ export function resolveProxyPolicy(env: EnvLookup): ProxyResolution {
 /**
  * Resolve which proxy one URL goes through under a policy.
  *
- * This is the single answer both the installed dispatcher and `dsh-web-fetch-http` consult, so a URL
- * can never be pinned to a resolved address by one and tunnelled by the other.
+ * Both environment dispatch and route inspection use this matcher.
  *
  * @param policy - the active policy.
  * @param url - the request URL.

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import type { Context } from '@deepseek-ai/cordis'
+import type { DesktopProxyTrustState } from '../src/types.ts'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { usePinnedBrowserLanguages } from '@deepseek-ai/dsh-client-test-runtime'
-import { act, fireEvent, screen } from '@testing-library/react'
-import { expect, onTestFinished } from 'vitest'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { beforeEach, expect, onTestFinished, vi } from 'vitest'
 
 usePinnedBrowserLanguages('en-US')
 
@@ -36,7 +37,7 @@ const contribution = {
   },
 }
 
-it('renders a contributed section icon and restores the default after its plugin unloads', async ({ start }) => {
+beforeEach(() => {
   // jsdom omits the browser method used when the settings row receives focus.
   const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value() {} })
@@ -44,6 +45,9 @@ it('renders a contributed section icon and restores the default after its plugin
     if (descriptor === undefined) Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
     else Object.defineProperty(Element.prototype, 'scrollIntoView', descriptor)
   })
+})
+
+it('renders a contributed section icon and restores the default after its plugin unloads', async ({ start }) => {
   const c = await start()
   const plugin = c.ctx.plugin(contribution)
   await act(async () => { await plugin })
@@ -80,4 +84,63 @@ it('renders a contributed section icon and restores the default after its plugin
   await act(async () => { await plugin.dispose() })
   expect(screen.queryByRole('button', { name: 'Custom' })).toBeNull()
   expect(c.ctx.slots.entries('settings.section.icon')).toHaveLength(0)
+}, 60_000)
+
+it('opens both desktop proxy controls from the sidebar and returns to General', async ({ start }) => {
+  let saved: DesktopProxyTrustState = { mode: 'system' }
+  const trust = { get: vi.fn(async () => saved), setMode: vi.fn(async (mode: DesktopProxyTrustState['mode']) => saved = { mode }) }
+  const route = { address: '', noProxy: '', useSystemProxy: false }
+  vi.stubGlobal('dshDesktop', {
+    protocolVersion: 1,
+    proxySettings: { get: async () => route, save: async (settings: typeof route) => ({ kind: 'saved', settings }) },
+    proxyTrust: trust,
+  })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  await start()
+  fireEvent.click(screen.getByRole('button', { name: 'Account menu' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }))
+  const general = screen.getByRole('button', { name: 'General' })
+  const proxy = screen.getByRole('button', { name: 'Network settings' })
+  expect(general.getAttribute('aria-current')).toBe('true')
+  expect(screen.queryByRole('textbox', { name: 'Proxy' })).toBeNull()
+  expect(screen.queryByRole('radiogroup', { name: 'Proxy certificates' })).toBeNull()
+
+  fireEvent.click(proxy)
+  expect(proxy.getAttribute('aria-current')).toBe('true')
+  expect(proxy.querySelector('svg')?.getAttribute('data-icon')).toBe('dsw-icon-globe-outline-medium')
+  expect(screen.getByRole('heading', { level: 2, name: 'Network settings' })).toBeTruthy()
+  expect(screen.getByRole('heading', { level: 3, name: 'Proxy server' })).toBeTruthy()
+  expect(screen.getByRole('heading', { level: 3, name: 'Proxy certificates' })).toBeTruthy()
+  const address = await screen.findByRole('textbox', { name: 'Proxy' })
+  const bypass = screen.getByRole('textbox', { name: 'No Proxy' })
+  const certificates = screen.getByRole('radiogroup', { name: 'Proxy certificates' })
+  expect(within(screen.getByRole('dialog', { name: 'Settings' })).getAllByRole('textbox')).toEqual([address, bypass])
+  expect(within(certificates).queryByRole('button')).toBeNull()
+  expect(certificates.querySelector('input[type="file"]')).toBeNull()
+  expect(within(certificates).getAllByRole('radio')).toHaveLength(3)
+  expect(within(certificates).getByRole('radio', { name: 'Use operating system certificates', checked: true })).toBeTruthy()
+  const node = within(certificates).getByRole('radio', { name: 'Use Node.js certificates' })
+  fireEvent.click(node)
+  await waitFor(() => { expect(within(certificates).getByRole('radio', { checked: true })).toBe(node) })
+  expect(trust.setMode).toHaveBeenCalledExactlyOnceWith('node')
+
+  const pac = screen.getByRole('checkbox', { name: 'Use system proxy or PAC', checked: false })
+  expect(bypass.compareDocumentPosition(pac) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  const reads = trust.get.mock.calls.length
+  fireEvent.click(pac)
+  fireEvent.click(screen.getByRole('button', { name: 'Save proxy settings' }))
+  await screen.findByText(/^Saved\. Restart/)
+  expect(trust.get).toHaveBeenCalledTimes(reads)
+
+  fireEvent.click(general)
+  expect(screen.getByRole('heading', { name: 'General' })).toBeTruthy()
+  expect(screen.queryByRole('textbox', { name: 'Proxy' })).toBeNull()
+  expect(screen.queryByRole('radiogroup', { name: 'Proxy certificates' })).toBeNull()
+
+  fireEvent.click(proxy)
+  expect(screen.getByRole('radio', { name: 'Use Node.js certificates', checked: true })).toBeTruthy()
+  saved = { mode: 'insecure' }
+  fireEvent.focus(window)
+  await screen.findByRole('radio', { name: 'Skip certificate verification', checked: true })
+  expect(trust.setMode).toHaveBeenCalledTimes(1)
 }, 60_000)

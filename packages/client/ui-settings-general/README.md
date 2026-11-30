@@ -101,6 +101,10 @@ ctx.slots.inject('settings.general.group.acme.item', () => ctx.slots.register({
 
 `ctx.slots.inject` waits for each declaration, removes its contributions when that declaration collapses, and restores them after redeclaration. Unloading a group removes its child declaration and rows together; unloading a contributing plugin removes its own registrations.
 
+### Desktop network settings
+
+Open **Network settings** from the Settings sidebar. Under **Proxy server**, configure **Proxy**, **No Proxy**, or system proxy/PAC. Under **Proxy certificates**, choose operating system certificates (default), Node.js certificates, or **Skip certificate verification**. Skipping verification prevents Desktop from confirming the identity of the HTTPS proxy or HTTPS destination. Desktop saves these preferences for the next launch. See [Network proxy](../../../docs/user/guide/network-proxy.md#desktop-proxy-ca).
+
 ### Opening the configuration file
 
 On a loopback browser, the shell renders **Open configuration file** only when the Host confirms that a provider-owned local document can be prepared. The action opens that document in the native text editor (bypassing the browser file association on macOS). Remote browsers never register this native-open action, including on configured public deployments; their preferences persist through the Host settings service.

@@ -194,6 +194,8 @@ export function readWorkspaceManifests(repositoryRoot: string): WorkspaceManifes
 }
 
 const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
+  // The optional system proxy dispatcher and the main entry share the routing policy.
+  '@deepseek-ai/dsh-http-proxy': ['lib/policy-*.js', 'lib/system-proxy-*.js'],
   // Tools entry points share error classes and invocation stages through runtime chunks.
   '@deepseek-ai/dsh-tools': ['lib/pipeline.js', 'lib/shared-*.js'],
   // The embedded OAR implementation retains its upstream license.

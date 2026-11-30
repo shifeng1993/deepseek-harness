@@ -17,11 +17,13 @@
     "lib/cli.js"
   ],
   "dependencies": {
+    "@deepseek-ai/dsh-http-proxy": "workspace:*",
     "koffi": "3.1.1",
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/dsh": "workspace:*",
     "@deepseek-ai/dsh-agent": "workspace:*",
     "@deepseek-ai/dsh-app-boot": "workspace:*",
+    "@deepseek-ai/dsh-error": "workspace:*",
     "@deepseek-ai/dsh-client-connection": "workspace:*",
     "@deepseek-ai/dsh-host-webserver": "workspace:*",
     "@deepseek-ai/dsh-host-authentication-desktop": "workspace:*",

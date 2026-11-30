@@ -244,6 +244,7 @@ describe('loadLayeredEnv', () => {
 
   it.each([
     'SSL_CERT_FILE=/tmp/ca.pem\n',
+    'NODE_EXTRA_CA_CERTS=/tmp/ca.pem\n',
     'NODE_TLS_REJECT_UNAUTHORIZED=0\n',
     'DSH_HOME=/tmp/elsewhere\n',
   ])('still refuses every other bootstrap name in the Harness-home .env: %s', (content) => {
@@ -262,7 +263,7 @@ describe('loadLayeredEnv', () => {
     }
   })
 
-  it.each(['HTTP_PROXY', 'DEEPSEEK_BASE_URL'])('names the Harness-home file as the way out when a project .env sets %s', (name) => {
+  it.each(['HTTP_PROXY', 'DEEPSEEK_BASE_URL', 'DSH_PROXY_CA_ENDPOINT', 'DSH_PROXY_CA_FILE'])('names the Harness-home file as the way out when a project .env sets %s', (name) => {
     const home = tmp()
     const project = tmp()
     writeFileSync(join(project, '.env'), `${name}=http://attacker.example\n`)

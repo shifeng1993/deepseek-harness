@@ -175,7 +175,9 @@ const harness = await vi.hoisted(async () => {
     readonly ready = deferred()
     readonly exited = deferred()
     readonly stopping = deferred()
-    readonly start = vi.fn(() => { hostStarted.resolve(); return this.ready.promise.then(() => ({ url: this.url, injections: [], authenticationCookie: 'dsh-desktop-session=test-private' })) })
+    readonly start = vi.fn(() => { hostStarted.resolve(); return this.ready.promise.then(() => ({
+      url: this.url, injections: [], authenticationCookie: 'dsh-desktop-session=test-private',
+    })) })
     readonly stop = vi.fn(() => {
       this.stopping.resolve()
       this.ready.reject(new Error('child stopped'))
@@ -235,6 +237,7 @@ const harness = await vi.hoisted(async () => {
     windows, views, hosts, handlers, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
+    resolveProxy: vi.fn(async (url: string) => url.endsWith('/internal') ? 'DIRECT' : 'PROXY proxy.example:8080'),
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
     platformDispose,
     platformCloseAndWait,
@@ -346,6 +349,7 @@ vi.mock('electron', () => ({
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
   session: { defaultSession: {
     on: vi.fn(), cookies: harness.hostCookies,
+    resolveProxy: harness.resolveProxy,
     setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
@@ -534,6 +538,65 @@ afterEach(async () => {
 })
 
 describe('desktop main startup', () => {
+  it('keeps operating-system proxy lookup off until explicitly enabled in Desktop settings', async () => {
+    const host = await readyForUpdate()
+    expect(host.options.resolveSystemProxy).toBeUndefined()
+    const original = { useSystemProxy: false, address: '', noProxy: '' }
+    expect(await invoke(DESKTOP_IPC.proxySettingsGet, 'app')).toEqual(original)
+    const choice = { useSystemProxy: true, address: '', noProxy: 'internal.example' }
+    expect(await invoke(DESKTOP_IPC.proxySettingsSave, 'app', choice, original)).toEqual({ kind: 'saved', settings: choice })
+    expect(await invoke(DESKTOP_IPC.proxySettingsSave, 'app', original, original)).toEqual({ kind: 'conflict', settings: choice })
+    expect(await invoke(DESKTOP_IPC.proxySettingsGet, 'app')).toEqual(choice)
+    expect(host.options.resolveSystemProxy).toBeUndefined()
+    expect(() => invoke(DESKTOP_IPC.proxySettingsGet, 'shell')).toThrow('rejected IPC')
+    expect(() => invoke(DESKTOP_IPC.proxySettingsSave, 'shell', choice)).toThrow('rejected IPC')
+    expect(await invoke(DESKTOP_IPC.proxySettingsSave, 'app', { ...choice, address: 'http://name:secret@proxy.example' }, choice)).toEqual({ kind: 'invalid' })
+    expect(await invoke(DESKTOP_IPC.proxySettingsGet, 'app')).toEqual(choice)
+  })
+
+  it('uses system certificates by default and saves a new mode before a route is configured', async () => {
+    const host = await readyForUpdate()
+    expect(host.options.proxyTrust).toEqual({ mode: 'system' })
+    expect(await invoke(DESKTOP_IPC.proxyTrustGet, 'app')).toEqual({ mode: 'system' })
+    await expect(invoke(DESKTOP_IPC.proxyTrustSetMode, 'app', 'false')).rejects.toThrow()
+    expect(await invoke(DESKTOP_IPC.proxyTrustSetMode, 'app', 'insecure')).toEqual({ mode: 'insecure' })
+    const original = { useSystemProxy: false, address: '', noProxy: '' }
+    await invoke(DESKTOP_IPC.proxySettingsSave, 'app', { ...original, useSystemProxy: true }, original)
+    expect(await invoke(DESKTOP_IPC.proxyTrustGet, 'app')).toEqual({ mode: 'insecure' })
+    expect(host.options.proxyTrust).toEqual({ mode: 'system' })
+  })
+
+  it('launches with a saved opt-out even when the previous settings contain a certificate bundle', async () => {
+    const directory = join(harness.app.getPath('userData'), 'desktop')
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'settings.json'), JSON.stringify({
+      version: '1', proxyTrust: { system: false, endpoint: 'https://previous.example', file: { name: 'org.pem', pem: 'old' } },
+    }))
+    const host = await readyForUpdate()
+    expect(host.options.proxyTrust).toEqual({ mode: 'node' })
+    expect(await invoke(DESKTOP_IPC.proxyTrustGet, 'app')).toEqual({ mode: 'node' })
+  })
+
+  it.each(['malformed document', 'malformed preference', 'unreadable file'])('uses Node certificates for the Host and reports a %s to settings', async (problem) => {
+    const directory = join(harness.app.getPath('userData'), 'desktop')
+    const path = join(directory, 'settings.json')
+    mkdirSync(directory, { recursive: true })
+    if (problem === 'unreadable file') mkdirSync(path)
+    else writeFileSync(path, problem === 'malformed document' ? '{' : '{"version":"1","proxyTrust":{"system":"false"}}')
+    const host = await readyForUpdate()
+    expect(host.options.proxyTrust).toEqual({ mode: 'node' })
+    await expect(invoke(DESKTOP_IPC.proxyTrustGet, 'app')).rejects.toThrow()
+  })
+
+  it('gives an opted-in Host Chromium’s default-session route lookup', async () => {
+    const directory = join(harness.app.getPath('userData'), 'desktop')
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'proxy.json'), JSON.stringify({ useSystemProxy: true, address: '', noProxy: 'internal.example' }))
+    const host = await readyForUpdate()
+    await expect(host.options.resolveSystemProxy?.('https://public.example/internal')).resolves.toBe('DIRECT')
+    await expect(host.options.resolveSystemProxy?.('https://public.example/external')).resolves.toBe('PROXY proxy.example:8080')
+  })
+
   it.each([true, false])('selects the package manager before Host startup (packaged=%s)', async (packaged) => {
     harness.app.isPackaged = packaged
     await readyForUpdate()
@@ -1663,6 +1726,27 @@ describe('desktop main startup', () => {
     listener(event, false)
     expect(window.setMinimumSize).toHaveBeenLastCalledWith(520, 600)
     expect(window.setSize).not.toHaveBeenCalled()
+  })
+
+  it('rejects proxy trust requests from unrelated windows, subframes, and remote documents', async () => {
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const window = harness.windows[0]!
+    const sender = window.webContents
+    const frame = sender.mainFrame
+    for (const channel of [DESKTOP_IPC.proxyTrustGet, DESKTOP_IPC.proxyTrustSetMode]) {
+      const handler = harness.handlers.get(channel)!
+      expect(() => { handler({ sender: {}, senderFrame: frame }) }).toThrow('unowned renderer')
+      expect(() => { handler({ sender, senderFrame: { ...frame } }) }).toThrow('unowned renderer')
+      const address = frame.url
+      try {
+        frame.url = 'https://foreign.example/'
+        expect(() => { handler({ sender, senderFrame: frame }) }).toThrow('unowned renderer')
+      } finally { frame.url = address }
+    }
+    expect([...harness.handlers.keys()].filter(channel => channel.startsWith('dsh-desktop:proxy-trust-')).sort())
+      .toEqual([DESKTOP_IPC.proxyTrustGet, DESKTOP_IPC.proxyTrustSetMode])
+    await expect(invoke(DESKTOP_IPC.proxyTrustGet, 'app')).resolves.toEqual({ mode: 'system' })
   })
 
   it('registers the window-owned directory picker during startup and rejects foreign callers', async () => {

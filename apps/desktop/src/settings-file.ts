@@ -2,6 +2,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import type { DesktopProxyTrustState } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import { z } from 'zod'
 
 /** Current generation written on startup initialization, legacy migration, and explicit UI saves. */
@@ -12,6 +13,12 @@ const preferencesSchema = z.object({
   channel: z.enum(['nightly', 'stable']),
   channelUnlocked: z.boolean(),
 })
+// Legacy selections may carry a proxy origin and PEM. Only their system flag determines trust.
+const legacyProxyTrustSchema = z.object({ system: z.boolean(), mode: z.never().optional() })
+  .transform(({ system }): DesktopProxyTrustState => ({ mode: system ? 'system' : 'node' }))
+/** Modes accepted from the settings file and renderer IPC. */
+export const proxyCertificateModeSchema = z.enum(['system', 'node', 'insecure'])
+const proxyTrustSchema = z.union([z.strictObject({ mode: proxyCertificateModeSchema }), legacyProxyTrustSchema])
 const documentSchema = z.looseObject({
   version: z.literal(DESKTOP_SETTINGS_VERSION).optional(),
   updates: z.looseObject({}).optional(),
@@ -25,7 +32,7 @@ export type DesktopSettingsDocument = z.infer<typeof documentSchema>
 export type DesktopSettingsProblem =
   | { kind: 'read' }
   | { kind: 'invalid'; reason: 'json' | 'structure' }
-  | { kind: 'invalid'; reason: 'field'; field: keyof DesktopUpdatePreferences }
+  | { kind: 'invalid'; reason: 'field'; field: keyof DesktopSettingsValues }
   | { kind: 'write'; operation: 'initialize' | 'save'; effect: 'unchanged' | 'unknown' | 'written' }
 
 /** A storage or validation failure; business consumers decide fallback or suspension. */
@@ -46,7 +53,8 @@ export type DesktopSettingsField<T> =
   | { kind: 'valid'; value: T }
   | { kind: 'invalid'; error: DesktopSettingsFileError }
 
-type DesktopSettingsFields = { [K in keyof DesktopUpdatePreferences]: DesktopSettingsField<DesktopUpdatePreferences[K]> }
+type DesktopSettingsValues = DesktopUpdatePreferences & { proxyTrust: DesktopProxyTrustState }
+type DesktopSettingsFields = { [K in keyof DesktopSettingsValues]: DesktopSettingsField<DesktopSettingsValues[K]> }
 
 /** File state and independent field results; a missing file is never implicitly created. */
 export type DesktopSettingsRead =
@@ -58,7 +66,7 @@ export type DesktopSettingsRead =
     fields: DesktopSettingsFields
   }
 
-function field<T>(schema: z.ZodType<T>, value: unknown, name: keyof DesktopUpdatePreferences, path: string): DesktopSettingsField<T> {
+function field<T>(schema: z.ZodType<T>, value: unknown, name: keyof DesktopSettingsValues, path: string): DesktopSettingsField<T> {
   if (value === undefined) return { kind: 'absent' }
   const result = schema.safeParse(value)
   return result.success ? { kind: 'valid', value: result.data }
@@ -66,9 +74,7 @@ function field<T>(schema: z.ZodType<T>, value: unknown, name: keyof DesktopUpdat
 }
 
 function hasInvalidField(fields: DesktopSettingsFields): boolean {
-  return fields.allowTestAuthPopupWindow.kind === 'invalid'
-    || fields.channel.kind === 'invalid'
-    || fields.channelUnlocked.kind === 'invalid'
+  return Object.values(fields).some(field => field.kind === 'invalid')
 }
 
 function migrateLegacyDocument(document: DesktopSettingsDocument): DesktopSettingsDocument {
@@ -122,7 +128,10 @@ export class DesktopSettingsFile {
     const result = documentSchema.safeParse(value)
     if (!result.success) return { kind: 'error', error: new DesktopSettingsFileError({ kind: 'invalid', reason: 'structure' }, this.path) }
     const document = result.data
+    const proxyTrust = field(proxyTrustSchema, document.proxyTrust, 'proxyTrust', this.path)
+    if (proxyTrust.kind === 'valid') document.proxyTrust = proxyTrust.value
     return { kind: 'ready', document, fields: {
+      proxyTrust,
       allowTestAuthPopupWindow: field(preferencesSchema.shape.allowTestAuthPopupWindow,
         document.updates?.allowTestAuthPopupWindow, 'allowTestAuthPopupWindow', this.path),
       channel: field(preferencesSchema.shape.channel, document.updates?.channel, 'channel', this.path),
@@ -162,7 +171,17 @@ export class DesktopSettingsFile {
     if (result.kind === 'error') throw result.error
   }
 
-  private async mutate(request: { kind: 'initialize' } | { kind: 'save'; updates: Partial<DesktopUpdatePreferences> }): Promise<DesktopSettingsRead> {
+  /**
+   * Update proxy trust under the same lock as release settings.
+   * @param preference - Certificate mode for proxied requests.
+   * @returns after atomic replacement and lock release.
+   */
+  async saveProxyTrust(preference: DesktopProxyTrustState): Promise<void> {
+    await this.mutate({ kind: 'save', proxyTrust: preference })
+  }
+
+  private async mutate(request: { kind: 'initialize' } | { kind: 'save'; updates: Partial<DesktopUpdatePreferences> }
+    | { kind: 'save'; proxyTrust: DesktopProxyTrustState }): Promise<DesktopSettingsRead> {
     let effect: 'unchanged' | 'unknown' | 'written' = 'unchanged'
     try {
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
@@ -191,7 +210,9 @@ export class DesktopSettingsFile {
           return this.inspect(next)
         }
         const document = current.kind === 'ready' ? current.document : {}
-        const next = { ...document, version: DESKTOP_SETTINGS_VERSION, updates: { ...document.updates, ...request.updates } }
+        const next: DesktopSettingsDocument = { ...document, version: DESKTOP_SETTINGS_VERSION }
+        if ('updates' in request) next.updates = { ...document.updates, ...request.updates }
+        else next.proxyTrust = request.proxyTrust
         const raw = `${JSON.stringify(next, null, 2)}\n`
         effect = 'unknown'
         await writeFileAtomic(this.path, raw, { mode: 0o600 })

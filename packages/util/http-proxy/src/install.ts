@@ -7,11 +7,20 @@
  * @module @deepseek-ai/dsh-http-proxy/install
  */
 
-import type { Dispatcher, Pool } from 'undici'
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import type { Dispatcher, Pool, ProxyAgent } from 'undici'
 import {
+  proxyTlsOptions, resolveProxyCa, resolveProxyTls, type ProxyCa, type ProxyCertificateMode, type ResolvedProxyCa,
+} from './proxy-ca.ts'
+import type { ProxyCandidate, SystemProxyDispatcher, SystemProxyPolicy, SystemProxyResolver } from './system-proxy.ts'
+import {
+  hasProxyAddress,
+  type DesktopProxyDefaults,
+  withDesktopProxyDefaults,
   isSupportedProxyUrl,
   POLICY_ENV_NAMES,
   PROXY_ENV_NAMES,
+  proxyBypassFromEnvironment,
   proxyForUrl,
   resolveProxyPolicy,
   type EnvLookup,
@@ -19,8 +28,14 @@ import {
 } from './policy.ts'
 
 
-/** The active policy, or `undefined` until one is installed. Process-wide, like the dispatcher it tracks. */
-let active: ProxyPolicy | undefined
+/** The active policy and the transport from the same installation. */
+let active: {
+  readonly policy: ProxyPolicy
+  readonly dispatcher?: Dispatcher
+  readonly system?: { policy: SystemProxyPolicy; dispatcher: SystemProxyDispatcher }
+  readonly desktop: DesktopProxyDefaults | undefined
+  readonly proxyCa: ResolvedProxyCa | undefined
+} | undefined
 
 /**
  * The proxy environment as the user exported it, or `undefined` when no policy is installed.
@@ -34,24 +49,14 @@ let active: ProxyPolicy | undefined
  */
 let inheritedProxyEnv: Readonly<Record<string, string | undefined>> | undefined
 
-/** The dispatcher installed with {@link active}, so a route can hand back the one already routing. */
-let installed: Dispatcher | undefined
-
 /**
- * How this process must send one request.
- *
- * A caller that branches on the answer needs the transport that answer assumed, or an install or
- * disposal landing between the two would send the request somewhere the branch did not clear. The
- * proxied arm therefore carries the dispatcher already routing by this policy: it is process-wide
- * and long-lived, so a caller uses it and never closes it. Disposal closes that dispatcher rather
- * than destroying it, so a request already dispatched when a policy is unmounted still finishes.
+ * Ordered candidates and the borrowed transport that dispatches the resolved request.
+ * The caller leaves transport disposal to the installation.
  */
-export type ProxyRoute =
-  | { readonly proxied: true; readonly proxy: string; readonly dispatcher: Dispatcher }
-  | { readonly proxied: false }
-
-/** A route that sends nothing through a proxy, shared because it carries no per-request state. */
-const DIRECT_ROUTE: ProxyRoute = { proxied: false }
+export interface ResolvedProxyRoute {
+  readonly candidates: readonly ProxyCandidate[]
+  readonly dispatcher: Dispatcher
+}
 
 /** Optional dispatcher transport choices shared by global installation and per-request construction. */
 export interface DispatcherOptions {
@@ -60,6 +65,18 @@ export interface DispatcherOptions {
    * for a caller that cannot tolerate an idle h2 session's informational `UND_ERR_INFO` error.
    */
   readonly allowH2?: boolean
+  /** Additional CAs for destination TLS through one selected proxy endpoint. */
+  readonly proxyCa?: ProxyCa | undefined
+  /** System lookup used only when the environment supplies no proxy address. */
+  readonly systemProxyResolver?: SystemProxyResolver
+  /** Trusted Desktop defaults. Explicit environment addresses own both schemes. */
+  readonly desktopProxy?: DesktopProxyDefaults
+}
+
+/** Launch-time trust choices inherited by caller-owned routed dispatchers. */
+export interface ProxyInstallationOptions extends DispatcherOptions {
+  /** Verification and CA selection for TLS to the proxy and tunneled destinations. Omit to inherit Node's TLS settings. */
+  readonly proxyCertificateMode?: ProxyCertificateMode | undefined
 }
 
 /**
@@ -72,17 +89,68 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
 }
 
 /**
- * Decide how to send one request, and hand back the transport that decision assumed.
+ * Resolve the ordered candidates for this URL and a borrowed dispatcher.
  *
- * @param url - the request URL.
- * @returns the proxied route with its proxy URL and dispatcher, or the direct route.
+ * A system result binds the first dispatch to this URL. Later dispatches, including redirects,
+ * use ordinary routing. Send through the returned dispatcher to reuse the lookup. Do not close it.
+ *
+ * @param url - the exact request URL.
+ * @param signal - optional cancellation for the lookup.
+ * @returns the candidates and the transport that can use them.
+ */
+export async function resolveProxyRouteFor(url: URL, signal?: AbortSignal): Promise<ResolvedProxyRoute> {
+  const { getGlobalDispatcher } = await import('undici')
+  signal?.throwIfAborted()
+  const transport = active
+  if (transport?.system !== undefined) return await transport.system.dispatcher.routeFor(url, signal)
+  const proxy = transport === undefined ? undefined : proxyForUrl(transport.policy, url)
+  const dispatcher = transport?.dispatcher ?? getGlobalDispatcher()
+  return { candidates: proxy === undefined ? [{ kind: 'direct' }] : [{ kind: 'proxy', proxy }], dispatcher }
+}
+
+/** Static routing decision with the installed dispatcher when the URL is proxied. */
+export type ProxyRoute =
+  | { readonly proxied: true; readonly proxy: string; readonly dispatcher: Dispatcher }
+  | { readonly proxied: false }
+
+/**
+ * Inspect an environment or manually configured route synchronously.
+ * @param url - Request URL.
+ * @returns Direct or the selected proxy and its borrowed transport.
+ * @throws When Desktop system routing is active. Use resolveProxyRouteFor for request-time selection.
  */
 export function proxyRouteFor(url: URL): ProxyRoute {
-  const policy = active
-  const dispatcher = installed
-  if (policy === undefined || dispatcher === undefined) return DIRECT_ROUTE
-  const proxy = proxyForUrl(policy, url)
-  return proxy === undefined ? DIRECT_ROUTE : { proxied: true, proxy, dispatcher }
+  if (active?.system !== undefined) {
+    throw new HarnessError('System routing requires await resolveProxyRouteFor(url)', 'HTTP_PROXY_ASYNC_ROUTE_REQUIRED')
+  }
+  const proxy = active === undefined ? undefined : proxyForUrl(active.policy, url)
+  if (proxy === undefined || active?.dispatcher === undefined) return { proxied: false }
+  return { proxied: true, proxy, dispatcher: active.dispatcher }
+}
+
+function selectSystemPolicy(env: EnvLookup, options: DispatcherOptions): SystemProxyPolicy | undefined {
+  if (hasProxyAddress(env)) return undefined
+  if (options.systemProxyResolver !== undefined) {
+    return { resolver: options.systemProxyResolver, noProxy: proxyBypassFromEnvironment(env) }
+  }
+  return undefined
+}
+
+function prepareProxyAgent(
+  ProxyAgent: typeof import('undici').ProxyAgent,
+  proxy: string,
+  options: Omit<ProxyAgent.Options, 'uri'>,
+  proxyCa: ResolvedProxyCa | undefined,
+): Dispatcher {
+  return new ProxyAgent({ ...options, uri: proxy, ...proxyTlsOptions(proxy, proxyCa) })
+}
+
+async function createSystemDispatcher(
+  policy: SystemProxyPolicy, options: DispatcherOptions, proxyCa: ResolvedProxyCa | undefined,
+): Promise<SystemProxyDispatcher> {
+  const { SystemProxyDispatcher } = await import('./system-proxy.ts')
+  const { ProxyAgent } = await import('undici')
+  return new SystemProxyDispatcher(policy, (proxy, next) => prepareProxyAgent(ProxyAgent, proxy, next, proxyCa), h2Options(options))
 }
 
 /**
@@ -156,10 +224,13 @@ function writeProxyEnv(values: Readonly<Record<string, string | undefined>>): ()
  * the user named for it — the route and the diagnostic would then disagree.
  *
  * @param policy - the policy to route by; it must proxy at least one scheme.
- * @param options - optional dispatcher overrides; `allowH2` unset keeps undici's own default.
+ * @param options - optional HTTP/2 override.
+ * @param proxyCa - resolved CA selection for this dispatcher.
  * @returns the dispatcher to install, owning every per-origin agent its factory created.
  */
-async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOptions = {}): Promise<Dispatcher> {
+async function createPolicyDispatcher(
+  policy: ProxyPolicy, options: DispatcherOptions, proxyCa: ResolvedProxyCa | undefined,
+): Promise<Dispatcher> {
   const { Agent, Pool, ProxyAgent } = await import('undici')
   // The HTTP/2 choice is the caller's: undici enables it by default, and a caller that cannot
   // tolerate an idle h2 session's informational `UND_ERR_INFO` error passes `allowH2: false`
@@ -171,7 +242,7 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
       // undici declares this parameter as `Object`, discarding the pool options it actually passes.
       const passed = passedOptions as Pool.Options
       const proxy = proxyForUrl(policy, new URL(origin.toString()))
-      if (proxy !== undefined) return new ProxyAgent({ ...passed, uri: proxy, ...h2 })
+      if (proxy !== undefined) return prepareProxyAgent(ProxyAgent, proxy, { ...passed, ...h2 }, proxyCa)
       // What undici's own default factory builds for these options, which `factory` replaces
       // wholesale. It reaches for a bare `Client` only at `connections: 1`, an option this
       // dispatcher never carries: it is constructed with undici's defaults.
@@ -184,8 +255,8 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
  * Route this process's outbound HTTP through `policy`.
  *
  * Installing replaces undici's global dispatcher, which is what Node's built-in `fetch` resolves, so
- * every caller that issues a plain `fetch()` is covered without knowing this package exists. A policy
- * that proxies nothing installs a direct dispatcher and leaves the environment untouched.
+ * callers that use that transport need no per-request configuration. A system policy supplies
+ * request-time routing without publishing proxy addresses to the environment.
  *
  * A worker thread has its own `globalThis` and so its own dispatcher; installing here does not
  * reach it. No worker installs one today: both this repository ships — the workflow engine and the
@@ -193,55 +264,66 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
  * credentials. A worker that needs the policy has to be handed one explicitly and install it itself.
  *
  * @param policy - the resolved policy to install.
- * @param options - optional dispatcher overrides; `allowH2` unset keeps undici's own default.
- * @returns a disposer restoring the previous dispatcher, policy, and environment, then closing the agent.
+ * @param options - dispatcher transport choices.
+ * @param systemPolicy - request-time routing source, when selected.
+ * @param proxyCa - resolved CA selection for this installation.
+ * @returns a disposer restoring the previous dispatcher, policy, and environment, then closing the owned transport.
  */
-async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOptions = {}): Promise<() => Promise<void>> {
-  const previousPolicy = active
+async function installGlobalProxy(
+  policy: ProxyPolicy,
+  options: DispatcherOptions,
+  systemPolicy: SystemProxyPolicy | undefined,
+  proxyCa: ResolvedProxyCa | undefined,
+): Promise<() => Promise<void>> {
+  if (systemPolicy !== undefined) {
+    const dispatcher = await createSystemDispatcher(systemPolicy, options, proxyCa)
+    const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici')
+    const previous = active
+    const previousDispatcher = getGlobalDispatcher()
+    const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
+    setGlobalDispatcher(dispatcher)
+    active = { policy, desktop: options.desktopProxy, dispatcher, system: { policy: systemPolicy, dispatcher }, proxyCa }
+    return async () => {
+      setGlobalDispatcher(previousDispatcher)
+      active = previous
+      restoreEnv?.()
+      await dispatcher.close()
+    }
+  }
   if (policy.source === 'none') {
-    // A direct policy mounted over an installed one must actually stop proxying. Recording the policy
-    // alone would leave the previous agent as the global dispatcher, so a plain `fetch()` would keep
-    // tunnelling while `proxyForUrl()` reported a direct connection — and `mode: 'off'` would be a
-    // silent no-op. With nothing installed there is nothing to displace.
-    if (previousPolicy === undefined) {
-      active = policy
+    // An unconfigured first installation leaves Undici's existing dispatcher in place.
+    if (active === undefined) {
+      active = { policy, desktop: options.desktopProxy, proxyCa }
       return () => {
-        active = previousPolicy
+        active = undefined
         return Promise.resolve()
       }
     }
-    const previousInstalled = installed
-    // The install underneath published its normalized policy into `process.env`, which is what a
-    // spawned child copies. With no policy active there is no normalization to stand behind, so the
-    // user's own values return for the window and the outer install's come back when it ends. An
-    // install underneath that proxied nothing published nothing, and there is nothing to put back.
-    const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
+    // A direct installation over an earlier policy replaces its dispatcher and restores the user's proxy environment.
     const undici = await import('undici')
-    const previous = undici.getGlobalDispatcher()
     const direct = new undici.Agent(h2Options(options))
+    const previous = active
+    const previousDispatcher = undici.getGlobalDispatcher()
+    const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
     undici.setGlobalDispatcher(direct)
-    active = policy
-    installed = undefined
+    active = { policy, desktop: options.desktopProxy, dispatcher: direct, proxyCa }
     return async () => {
-      undici.setGlobalDispatcher(previous)
-      active = previousPolicy
-      installed = previousInstalled
+      undici.setGlobalDispatcher(previousDispatcher)
+      active = previous
       restoreEnv?.()
       await direct.close()
     }
   }
-  const restoreEnv = applyPolicyEnv(policy)
   const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici')
+  const agent = await createPolicyDispatcher(policy, options, proxyCa)
+  const previous = active
   const previousDispatcher = getGlobalDispatcher()
-  const previousInstalled = installed
-  const agent = await createPolicyDispatcher(policy, options)
+  const restoreEnv = applyPolicyEnv(policy)
   setGlobalDispatcher(agent)
-  active = policy
-  installed = agent
+  active = { policy, desktop: options.desktopProxy, dispatcher: agent, proxyCa }
   return async () => {
     setGlobalDispatcher(previousDispatcher)
-    active = previousPolicy
-    installed = previousInstalled
+    active = previous
     restoreEnv()
     await agent.close()
   }
@@ -285,7 +367,7 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
  *   object when no proxy is active.
  */
 export function proxyEnvironmentForChild(): Readonly<Record<string, string | undefined>> {
-  const policy = active
+  const policy = active?.policy
   const inherited = inheritedProxyEnv
   if (policy === undefined || policy.source === 'none' || inherited === undefined) return {}
   const overlay: Record<string, string | undefined> = { NODE_USE_ENV_PROXY: '1' }
@@ -316,24 +398,29 @@ export function proxyEnvironmentForChild(): Readonly<Record<string, string | und
  *
  * @param env - the launch environment, whose own layering already prefers real variables over `.env` files.
  * @param report - receives one message per rejected value, in the order the values were considered.
- * @param options - optional dispatcher overrides; `allowH2` unset keeps undici's own default.
+ * @param options - transport overrides and the optional system resolver for an environment without a proxy address.
  * @returns a disposer restoring the previous dispatcher, policy, and environment.
  */
 export async function installProxyFromEnvironment(
   env: EnvLookup,
   report: (message: string) => void,
-  options: DispatcherOptions = {},
+  options: ProxyInstallationOptions = {},
 ): Promise<() => Promise<void>> {
-  const { policy, diagnostics } = resolveProxyPolicy(env)
+  const effective = withDesktopProxyDefaults(env, options.desktopProxy)
+  const { policy, diagnostics } = resolveProxyPolicy(effective)
   for (const diagnostic of diagnostics) report(diagnostic.message)
-  return await installGlobalProxy(policy, options)
+  const systemPolicy = selectSystemPolicy(effective, options)
+  const proxyTls = await resolveProxyTls(options.proxyCertificateMode)
+  const proxyCa = await resolveProxyCa(options.proxyCa, proxyTls)
+  return await installGlobalProxy(policy, options, systemPolicy, proxyCa)
 }
 
 /**
  * Build a dispatcher for callers that need their own transport choices without replacing the
- * process-wide dispatcher. It routes by the environment's resolved policy and carries the same
- * matcher the global install does, so a per-call dispatcher never disagrees with the launcher.
+ * process-wide dispatcher. An explicit environment address selects the environment policy.
+ * Otherwise, the caller can supply a system lookup or reuse the installed system policy.
  *
+ * This dispatcher inherits the installation's proxy certificate mode. A caller can replace the CA bundle for one proxy.
  * The caller owns the dispatcher and closes it once its last request finishes; one dispatcher
  * shared across a caller's requests keeps its connection pools.
  *
@@ -345,14 +432,18 @@ export async function createRouteDispatcher(
   env: EnvLookup,
   options: DispatcherOptions = {},
 ): Promise<Dispatcher> {
-  const { policy } = resolveProxyPolicy(env)
-  const dispatcher = policy.source === 'none'
-    ? await (async () => {
-      const { Agent } = await import('undici')
-      return new Agent(h2Options(options))
-    })()
-    : await createPolicyDispatcher(policy, options)
-  return dispatcher
+  const effective = withDesktopProxyDefaults(env, options.desktopProxy ?? active?.desktop)
+  const current = active
+  const system = selectSystemPolicy(effective, options) ?? (hasProxyAddress(effective) ? undefined : current?.system?.policy)
+  const { policy } = resolveProxyPolicy(effective)
+  if (system === undefined && policy.source === 'none') {
+    const { Agent } = await import('undici')
+    return new Agent(h2Options(options))
+  }
+  const proxyCa = options.proxyCa === undefined ? current?.proxyCa : await resolveProxyCa(options.proxyCa, current?.proxyCa?.proxyTls)
+  return system === undefined
+    ? await createPolicyDispatcher(policy, options, proxyCa)
+    : await createSystemDispatcher(system, options, proxyCa)
 }
 
 /**

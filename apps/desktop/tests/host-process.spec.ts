@@ -100,8 +100,11 @@ function projectWithHost(source = HTTP_HOST): string {
 
 function hostProcess(
   runtime: string, profile = runtime, onFailure?: (error: Error) => void, environment = process.env,
+  resolveProxy?: (url: string) => Promise<string>,
 ): DesktopHostProcess {
-  const host = new DesktopHostProcess(process.execPath, runtime, profile, { environment, onFailure })
+  const host = new DesktopHostProcess(process.execPath, runtime, profile, {
+    environment, onFailure, ...(resolveProxy === undefined ? {} : { resolveSystemProxy: resolveProxy }),
+  })
   hosts.push(host)
   return host
 }
@@ -112,6 +115,133 @@ afterEach(async () => {
 })
 
 describe('desktop host process', () => {
+  it('answers authenticated proxy lookups before readiness and rejects unsafe URLs', async () => {
+    const requests = [
+      { requestId: 1, url: 'https://public.example/a?b=c' },
+      { requestId: 2, url: 'https://user:password@private.example/' },
+      { requestId: 3, url: 'file:///private/data' },
+      { requestId: 4, url: 'https://private.example/#fragment' },
+      { requestId: 5, url: 'https://broken.example/' },
+      { requestId: 6, url: 'https://large.example/' + 'a'.repeat(65_537) },
+    ]
+    const runtime = projectWithHost(`
+process.on('message', message => {
+  if (message.type === 'desktop-auth') {
+    for (const request of ${JSON.stringify(requests)}) process.send({ type: 'system-proxy-request', ...request })
+    return
+  }
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+  if (message.type !== 'system-proxy-result') return
+  results.push(message)
+  if (results.length !== 6) return
+  process.send({ type: 'ready', url: 'http://127.0.0.1:3080/', injections: results.sort((a, b) => a.requestId - b.requestId) })
+})
+const results = []
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const resolver = vi.fn(async (url: string) => {
+      if (url === 'https://broken.example/') throw new Error('internal diagnostic')
+      return 'PROXY proxy.example:8080; DIRECT'
+    })
+    const host = hostProcess(runtime, runtime, undefined, process.env, resolver)
+    expect((await host.start()).injections).toEqual([
+      { type: 'system-proxy-result', requestId: 1, directive: 'PROXY proxy.example:8080; DIRECT' },
+      ...[2, 3, 4, 5, 6].map(requestId => ({ type: 'system-proxy-result', requestId, failed: true })),
+    ])
+    expect(resolver.mock.calls).toEqual([['https://public.example/a?b=c'], ['https://broken.example/']])
+  })
+
+  it('refuses a proxy request sent before the authentication handoff', async () => {
+    const runtime = projectWithHost(`
+process.send({ type: 'system-proxy-request', requestId: 1, url: 'https://public.example/' })
+process.on('message', message => {
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+  if (message.type === 'system-proxy-result') {
+    if (message.requestId !== 1 || message.failed !== true) throw new Error('expected proxy failure')
+    process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+  }
+  if (message.type === 'desktop-auth') process.send({ type: 'ready', url: 'http://127.0.0.1:3080/' })
+})
+`)
+    const resolver = vi.fn(async () => 'DIRECT')
+    const host = hostProcess(runtime, runtime, undefined, process.env, resolver)
+    await host.start()
+    expect(resolver).not.toHaveBeenCalled()
+  })
+
+  it('drops a cancelled Chromium result and keeps the next lookup independent', async () => {
+    const firstStarted = Promise.withResolvers<undefined>()
+    const firstDirective = Promise.withResolvers<string>()
+    const runtime = projectWithHost(`
+const sendRequest = (requestId, url) => process.send({ type: 'system-proxy-request', requestId, url })
+const results = []
+process.on('message', message => {
+  if (message.type === 'desktop-auth') sendRequest(1, 'https://first.example/')
+  if (message.type === 'update-tasks') {
+    process.send({ type: 'system-proxy-cancel', requestId: 1 })
+    sendRequest(2, 'https://second.example/')
+    process.send({ type: 'update-tasks', requestId: message.requestId, active: false })
+  }
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+  if (message.type !== 'system-proxy-result') return
+  results.push(message)
+  if (message.requestId === 2) process.send({ type: 'ready', url: 'http://127.0.0.1:3080/', injections: results })
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const host = hostProcess(runtime, runtime, undefined, process.env, async (url) => {
+      if (url === 'https://first.example/') {
+        firstStarted.resolve(undefined)
+        return await firstDirective.promise
+      }
+      firstDirective.resolve('PROXY stale.example:80')
+      await firstDirective.promise
+      return 'DIRECT'
+    })
+    const startup = host.start()
+    onTestFinished(() => { firstDirective.resolve('DIRECT') })
+    await firstStarted.promise
+    await host.updateTasks('inspect')
+    expect((await startup).injections).toEqual([{ type: 'system-proxy-result', requestId: 2, directive: 'DIRECT' }])
+  })
+
+  it('caps Chromium work even if the Host cancels each outstanding lookup', async () => {
+    const runtime = projectWithHost(`
+process.on('message', message => {
+  if (message.type === 'desktop-auth') {
+    for (let requestId = 1; requestId <= 32; requestId++) {
+      process.send({ type: 'system-proxy-request', requestId, url: 'https://unfinished.example/' })
+    }
+    return
+  }
+  if (message.type === 'update-tasks') {
+    for (let requestId = 1; requestId <= 32; requestId++) process.send({ type: 'system-proxy-cancel', requestId })
+    process.send({ type: 'system-proxy-request', requestId: 33, url: 'https://overflow.example/' })
+    process.send({ type: 'update-tasks', requestId: message.requestId, active: false })
+    return
+  }
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+  if (message.type === 'system-proxy-result') {
+    process.send({ type: 'ready', url: 'http://127.0.0.1:3080/', injections: [message] })
+  }
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const allStarted = Promise.withResolvers<undefined>()
+    const chromium = Promise.withResolvers<string>()
+    onTestFinished(() => { chromium.resolve('DIRECT') })
+    const resolve = vi.fn(async () => {
+      if (resolve.mock.calls.length === 32) allStarted.resolve(undefined)
+      return await chromium.promise
+    })
+    const host = hostProcess(runtime, runtime, undefined, process.env, resolve)
+    const startup = host.start()
+    await allStarted.promise
+    await host.updateTasks('inspect')
+    expect((await startup).injections).toEqual([{ type: 'system-proxy-result', requestId: 33, failed: true }])
+    expect(resolve).toHaveBeenCalledTimes(32)
+  })
+
   it('retains the announced run identity when startup fails before readiness', async () => {
     const runtime = projectWithHost(`
 process.once('message', message => {
@@ -345,6 +475,21 @@ process.send({ type: 'starting', runId: randomUUID() })
     expect(first.authenticationCookie).toMatch(/^dsh-desktop-session=[A-Za-z0-9_-]{43}$/)
     expect(first.authenticationCookie).not.toBe(second.authenticationCookie)
     expect(first.injections).toEqual([])
+  })
+
+  it.each(['system', 'node', 'insecure'] as const)('hands the %s certificate mode to the child with its credential', async (mode) => {
+    const runtime = projectWithHost(`
+process.on('message', message => {
+  if (message.type === 'desktop-auth') {
+    process.send({ type: 'ready', url: 'http://127.0.0.1:3080/', injections: [message.proxyTrust] })
+  }
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, { proxyTrust: { mode } })
+    hosts.push(host)
+    expect((await host.start()).injections).toEqual([{ mode }])
   })
 
   it('sends the credential once even when the child repeats starting', async () => {

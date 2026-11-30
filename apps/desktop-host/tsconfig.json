@@ -8,7 +8,9 @@
     "src"
   ],
   "references": [
+    { "path": "../../packages/util/http-proxy" },
     { "path": "../../packages/host/authentication-desktop" },
+    { "path": "../../packages/util/error" },
     { "path": "../../vendor/cordis" },
     { "path": "../../packages/core/agent" },
     { "path": "../../packages/api/workspace-files/tsconfig.host.json" },

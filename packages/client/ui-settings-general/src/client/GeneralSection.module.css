@@ -31,6 +31,10 @@
   background: var(--dsw-alias-settings-card-fill);
 }
 
+.card > [data-slot='settings.proxy.item'] > [data-slot-item] + [data-slot-item] {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
 .groupTitle {
   margin: 0;
   font-size: 13px;

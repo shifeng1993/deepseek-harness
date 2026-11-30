@@ -17,6 +17,8 @@ import { SettingsDocumentAction } from '../src/client/SettingsDocumentAction.tsx
 import { DesktopChannelRow, DesktopChannelToast } from '../src/client/DesktopChannelRow.tsx'
 import { DesktopChannelSource } from '../src/client/desktop-channel-source.ts'
 import type { DesktopChannelChangeResult, DesktopChannelState } from '../src/types.ts'
+import { DesktopProxySource } from '../src/client/desktop-proxy-source.ts'
+import { DesktopProxyRow } from '../src/client/DesktopProxyRow.tsx'
 import { DeveloperToolsRow } from '../src/client/DeveloperToolsRow.tsx'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/client/settings-mirror.ts'
@@ -91,6 +93,47 @@ describe('Desktop collapsed update badge', () => {
       expect(screen.queryByRole('img')).toBeNull()
     }
   })
+})
+
+it('saves manual routing and the system lookup preference only after explicit submission', async () => {
+  const initial = { address: '', noProxy: '', useSystemProxy: false }
+  const bridge = { get: async () => initial, save: vi.fn(async (value: typeof initial) => ({ kind: 'saved' as const, settings: value })) }
+  const source = new DesktopProxySource(bridge)
+  render(<DesktopProxyRow {...kit} t={t} useProxy={bindSnapshotSelector(source.store)}
+    save={(value, expected) => source.save(value, expected)} retry={() => { source.retry() }} />)
+  const checkbox = await screen.findByRole('checkbox', { name: 'Use system proxy or PAC' })
+  expect((checkbox as HTMLInputElement).checked).toBe(false)
+  fireEvent.click(checkbox)
+  fireEvent.change(screen.getByRole('textbox', { name: 'Proxy' }), { target: { value: 'http://proxy.example' } })
+  fireEvent.change(screen.getByRole('textbox', { name: 'No Proxy' }), { target: { value: 'internal.example' } })
+  expect(bridge.save).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Save proxy settings' }))
+  expect(bridge.save).toHaveBeenCalledWith({ useSystemProxy: true, address: 'http://proxy.example', noProxy: 'internal.example' }, initial)
+  await screen.findByText('Saved. Restart the desktop app to apply.')
+})
+
+it('preserves a failed proxy edit until the user reloads the saved settings', async () => {
+  const initial = { address: '', noProxy: '', useSystemProxy: false }
+  const bridge = { get: vi.fn(async () => initial), save: vi.fn().mockRejectedValue(new Error('write failed')) }
+  const source = new DesktopProxySource(bridge)
+  const { container } = render(<DesktopProxyRow {...kit} t={t} useProxy={bindSnapshotSelector(source.store)}
+    save={(value, expected) => source.save(value, expected)} retry={() => { source.retry() }} />)
+  const address = await screen.findByRole('textbox', { name: 'Proxy' })
+  fireEvent.submit(container.querySelector('form')!)
+  expect(bridge.save).not.toHaveBeenCalled()
+  fireEvent.change(address, { target: { value: 'http://proxy.example' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save proxy settings' }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en['proxy.saveFailed'])
+  const reread = Promise.withResolvers<typeof initial>()
+  bridge.get.mockReturnValueOnce(reread.promise)
+  act(() => { source.retry() })
+  fireEvent.change(address, { target: { value: 'http://other.example' } })
+  expect((address as HTMLInputElement).value).toBe('http://proxy.example')
+  await act(async () => { reread.reject(new Error('read failed')); await Promise.resolve() })
+  expect(screen.getByRole('alert').textContent).toBe(en['proxy.readingFailed'])
+  fireEvent.click(screen.getByRole('button', { name: 'Reload settings' }))
+  await waitFor(() => { expect(screen.getByRole('textbox', { name: 'Proxy' })).toHaveProperty('value', '') })
+  expect(screen.queryByRole('alert')).toBeNull()
 })
 
 it('toggles developer tools using the accepted setting and disables duplicate writes', async () => {

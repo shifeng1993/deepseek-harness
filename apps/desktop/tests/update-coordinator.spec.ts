@@ -40,6 +40,8 @@ describe('desktop release metadata', () => {
       pnpmVersion: '11.7.0',
     }
     expect(() => parseDesktopRelease({ ...base, version: 'stable' })).toThrow(/invalid desktop release metadata/u)
+    expect(() => parseDesktopRelease({ ...base, hostProtocolVersion: 5 })).toThrow(/invalid desktop release metadata/u)
+    expect(() => parseDesktopRelease({ ...base, hostProtocolVersion: 6 })).toThrow(/invalid desktop release metadata/u)
     expect(() => parseDesktopRelease({ ...base, hostProtocolVersion: 999 })).toThrow(/invalid desktop release metadata/u)
   })
 })

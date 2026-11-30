@@ -1,4 +1,4 @@
-/** Built Desktop Host credential receipt and shutdown before profile startup settles. */
+/** Built Desktop Host credential receipt, proxy IPC, and shutdown before profile startup settles. */
 
 import { fork } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -17,6 +17,8 @@ it.each([
   { event: 'disconnect', phase: 'startup', fail: true },
   { event: 'shutdown', phase: 'startup', fail: false },
   { event: 'shutdown', phase: 'startup', fail: true },
+  { event: 'disconnect', phase: 'proxy', fail: false },
+  { event: 'shutdown', phase: 'proxy', fail: false },
 ] as const)('settles $event while waiting for $phase (failure: $fail)', async ({ event, phase, fail }) => {
   const root = mkdtempSync(join(tmpdir(), 'desktop-disconnect-'))
   const modules = join(root, 'node_modules', '@deepseek-ai')
@@ -39,21 +41,30 @@ it.each([
       return { skippedBundles: [] };
     };
     export const reportSkippedBundles = () => {};
-    export const loadLayeredEnv = () => ({});
+    export const loadLayeredEnv = () => ({ get: () => undefined });
   `)
   writeFileSync(join(modules, 'dsh', 'package.json'), '{"type":"module","exports":{"./profile-boot":"./profile-boot.js"}}')
   writeFileSync(join(modules, 'dsh', 'profile-boot.js'), `
     import { writeFileSync } from 'node:fs';
     export function runProfile(options) {
-      process.send({ type: 'booting', packageManager: options.packageManager });
+      process.send({ type: 'booting', packageManager: options.packageManager, proxyCertificateMode: options.proxyCertificateMode });
+      const running = () => ({ ctx: { plugin: async () => {}, effect: () => {}, on: () => {}, inject: () => {},
+        connection: { authenticatedUrl: value => value }, webServer: { port: 19387 } },
+        shutdown: { shutdown: async () => writeFileSync(${JSON.stringify(join(root, 'stopped'))}, 'stopped') } });
+      if (${String(phase === 'proxy')}) {
+        return options.systemProxyResolver.resolve(new URL('https://public.example/path?query=value')).then(() => {
+          throw new Error('fixture expected the pending proxy lookup to reject');
+        }, error => {
+          if (error.message !== 'Desktop system proxy channel closed') throw error;
+          return running();
+        });
+      }
       return new Promise((resolve, reject) => {
         const settle = () => {
           process.off('disconnect', settle);
           process.off('message', onMessage);
           if (${String(fail)}) { reject(new Error('fixture boot failure')); return; }
-          resolve({ ctx: { plugin: async () => {}, effect: () => {}, on: () => {}, inject: () => {},
-            connection: { authenticatedUrl: value => value }, webServer: { port: 19387 } },
-            shutdown: { shutdown: async () => writeFileSync(${JSON.stringify(join(root, 'stopped'))}, 'stopped') } });
+          resolve(running());
         };
         const onMessage = message => { if (message.type === 'shutdown') settle(); };
         process.once('disconnect', settle);
@@ -84,23 +95,31 @@ it.each([
       child.on('message', (message) => {
         if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'starting') {
           if (phase === 'credentials') { resolve(undefined); return }
-          child.send({ type: 'desktop-auth', secret: randomBytes(32).toString('base64url') }, (error) => {
+          child.send({ type: 'desktop-auth', secret: randomBytes(32).toString('base64url'),
+            ...(event === 'shutdown' ? { proxyTrust: { mode: 'node' } } : {}),
+            ...(phase === 'proxy' ? { proxy: { useSystemProxy: true, address: '', noProxy: '' } } : {}) }, (error) => {
             if (error !== null) reject(error)
           })
         }
-        if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'booting' && 'packageManager' in message) {
+        if (typeof message !== 'object' || message === null || !('type' in message)) return
+        if (phase === 'startup' && message.type === 'booting' && 'packageManager' in message) {
           resolve(message as { packageManager: { command: string; args: string[]; env: Record<string, string> } })
         }
+        if (phase === 'proxy' && message.type === 'system-proxy-request') resolve(undefined)
       })
       child.once('error', reject)
       child.once('exit', (code) => { reject(new Error(`Host exited before ${phase}: ${String(code)} ${stderr}`)) })
     })
     if (phase === 'startup') {
+      expect(boot).toMatchObject({ proxyCertificateMode: event === 'shutdown' ? 'node' : 'system' })
       expect(boot?.packageManager.command).toBe(process.execPath)
       expect(boot?.packageManager.args).toEqual(['--expose-internals', pnpm])
       expect(boot?.packageManager.env.ELECTRON_RUN_AS_NODE).toBe('1')
       expect(boot?.packageManager.env.PATH).toBe(`${nodeBin}${delimiter}${process.env.PATH ?? ''}`)
     }
+    if (phase === 'proxy') expect(messages).toContainEqual({
+      type: 'system-proxy-request', requestId: 1, url: 'https://public.example/path?query=value',
+    })
     if (event === 'disconnect') child.disconnect()
     else await new Promise<void>((resolve, reject) => {
       child.send(event === 'shutdown' ? { type: 'shutdown' } : { type: 'desktop-auth', secret: 'bad-secret' }, (error) => {

@@ -106,6 +106,7 @@ describe('ui-settings-general apply', () => {
     const { c } = await client(mock, start)
     expect(c.ctx.locale.getSnapshot().active).toBe('zh')
     expectSeated(c)
+    expect(c.ctx.slots.spec('settings.proxy.item')).toBeUndefined()
     const entry = generalEntry(c)
     expect(entry.options).toMatchObject({ id: 'general', order: 0 })
     // The nav label is a locale-following thunk; owners resolve at read time.
@@ -132,6 +133,41 @@ describe('ui-settings-general apply', () => {
       expect(c.ctx.slots.entries(name).find(row => row.component === component)!.locale).toBe(NS)
     }
   }, COLD_BOOT_TIMEOUT_MS)
+
+  it('opens Desktop proxy certificates in a dedicated settings section and refreshes them on focus', async ({ mock, start }) => {
+    const state = { mode: 'system' }
+    const get = vi.fn().mockResolvedValue(state)
+    const setMode = vi.fn(async (mode: 'system' | 'node' | 'insecure') => ({ mode }))
+    vi.stubGlobal('dshDesktop', { protocolVersion: 1, proxyTrust: { get, setMode } })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const { c } = await client(mock, start)
+    const section = ownEntries(c, 'settings.section').find(entry => entry.options.id === 'proxy')
+    expect(section).toBeDefined()
+    expect(resolveSlotLabel(section!.options.label)).toBe('网络设置')
+    expect(c.ctx.slots.entries('settings.general.item').map(entry => entry.options.id)).not.toContain('desktop-proxy-trust')
+    const row = c.ctx.slots.entries('settings.proxy.item').find(entry => entry.options.id === 'desktop-proxy-trust')!
+    const injected = row.inject!() as Partial<import('../src/client/DesktopProxyTrustRow.tsx').ProxyTrustRowInjected>
+    expect(injected.hooks!.trust.getSnapshot().value).toEqual(state)
+    await injected.setMode!('node')
+    expect(injected.hooks!.trust.getSnapshot().value).toEqual({ mode: 'node' })
+    expect(setMode).toHaveBeenCalledExactlyOnceWith('node')
+    const reads = get.mock.calls.length
+    window.dispatchEvent(new Event('focus'))
+    expect(get.mock.calls.length).toBe(reads + 1)
+  })
+
+  it('offers manual routing in Network settings when the shell supplies only routing', async ({ mock, start }) => {
+    const get = vi.fn(async () => ({ address: '', noProxy: '', useSystemProxy: false }))
+    vi.stubGlobal('dshDesktop', { protocolVersion: 1, proxySettings: { get } })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const { c } = await client(mock, start)
+    expect(ownEntries(c, 'settings.section').map(entry => entry.options.id)).toContain('proxy')
+    expect(c.ctx.slots.entries('settings.proxy.item').map(entry => entry.options.id)).toEqual(['desktop-proxy'])
+    expect(c.ctx.slots.entries('settings.general.item').map(entry => entry.options.id)).not.toContain('desktop-proxy')
+    await c.unload(SELF)
+    await c.flush()
+    expect(c.ctx.slots.spec('settings.proxy.item')).toBeUndefined()
+  })
 
   it('reports a Coding Tools toggle only when a known value changes to the requested one', async ({ mock, start }) => {
     const { c } = await client(mock, start)

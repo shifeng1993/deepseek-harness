@@ -72,3 +72,41 @@ export interface DesktopChannelBridge {
    */
   subscribe(listener: (state: DesktopChannelState) => void): () => void
 }
+
+/** How Desktop verifies TLS certificates on connections through a proxy. */
+export interface DesktopProxyTrustState {
+  readonly mode: 'system' | 'node' | 'insecure'
+}
+
+/** Desktop certificate preferences apply at the next launch. Storage failures reject. */
+export interface DesktopProxyTrustBridge {
+  /** @returns The saved mode, defaulting to operating system certificates on first use. */
+  get(): Promise<DesktopProxyTrustState>
+  /**
+   * @param mode - Certificate verification mode for HTTPS proxies and proxied HTTPS destinations.
+   * @returns The saved preference.
+   */
+  setMode(mode: DesktopProxyTrustState['mode']): Promise<DesktopProxyTrustState>
+}
+
+/** Desktop owner’s proxy preferences for future application launches. */
+export interface DesktopProxySettings {
+  readonly useSystemProxy: boolean
+  readonly address: string
+  readonly noProxy: string
+}
+
+/** Result of an attempted Desktop routing change, with the accepted disk values after a conflict. */
+export type DesktopProxySaveResult = { kind: 'saved' | 'conflict'; settings: DesktopProxySettings } | { kind: 'invalid' }
+
+/** Private main-frame settings operations. Proxy environment values are never returned to the UI. */
+export interface DesktopProxySettingsBridge {
+  /** @returns Locally saved preferences, with an empty address and PAC disabled on first use. */
+  get(): Promise<DesktopProxySettings>
+  /**
+   * @param settings - New Desktop proxy preferences.
+   * @param expected - Settings last read by this editor.
+   * @returns The accepted settings, a conflicting edit, or a validation failure. Storage failures reject.
+   */
+  save(settings: DesktopProxySettings, expected: DesktopProxySettings): Promise<DesktopProxySaveResult>
+}
